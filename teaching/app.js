@@ -12,7 +12,7 @@ import {
   collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
   onSnapshot, query, orderBy, serverTimestamp, writeBatch, deleteField, Bytes
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
-import { getDatabase, ref as rtRef, set as rtSet, remove as rtRemove, onValue, onDisconnect } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
+import { getDatabase, ref as rtRef, set as rtSet, update as rtUpdate, remove as rtRemove, onValue, onDisconnect } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
 import { initPyConsole, togglePyConsole } from './pyconsole.js';
 
 /* ------------------------------------------------------------------ */
@@ -83,6 +83,8 @@ const S = {
   tool: 'pen', color: '#e11d48', width: 4,
   annVisible: true, followSync: true, fingerDraws: false, pencilOnly: navigator.maxTouchPoints > 1,
   strokes: {}, strokesPageId: null,
+  allStrokes: {},        // pageId → strokes for every page of the open block (one listener, instant page flips)
+  navAt: 0,              // timestamp of the newest page change this device has applied (ignores stale echoes)
   undo: [], redo: [],
   sync: 'connecting', pending: false,
   lastNavAt: 0,
@@ -563,10 +565,24 @@ async function showViewer(courseId, blockId) {
   if (!V.stage) initViewerDom();
   blockRef = doc(db, 'courses', courseId, 'blocks', blockId); const myRef = blockRef;
   S.block = null; S.pdf = null; S.pdfBytes = null; S.pdfFileId = null; S.pageIndex = 0; S.undo = []; S.redo = []; S.strokes = {}; S.strokesPageId = null;
+  S.allStrokes = {}; S.navAt = 0; S.lastViewAt = 0;
   resetZoom(false);
   V.wrap.hidden = true; V.empty.hidden = true; V.thumbs.innerHTML = '';
   S.sync = 'connecting'; updateSyncUI();
   liveInkStart(blockId);
+  // Annotations of all pages through one listener, so flipping pages shows ink immediately instead of
+  // waiting for a new per-page listener to make a server round trip.
+  const pagesUnsub = onSnapshot(collection(myRef, 'pages'), (snap) => {
+    if (blockRef !== myRef) return;
+    let touchesCurrent = false;
+    for (const ch of snap.docChanges()) {
+      const id = ch.doc.id;
+      if (ch.type === 'removed') delete S.allStrokes[id]; else S.allStrokes[id] = ch.doc.data().strokes || {};
+      if (id === S.strokesPageId) touchesCurrent = true;
+    }
+    if (touchesCurrent) { S.strokes = S.allStrokes[S.strokesPageId] || (S.allStrokes[S.strokesPageId] = {}); drawAnnotations(); }
+  }, (err) => console.warn('page strokes', err));
+  S.unsubs.push(pagesUnsub);
   let firstLoad = true, chain = Promise.resolve();
   const handle = async (snap) => {
     if (blockRef !== myRef) return;
@@ -584,9 +600,12 @@ async function showViewer(courseId, blockId) {
     // follow remote navigation
     const pages = b.pages || [];
     let targetIdx = S.pageIndex;
-    if (b.currentPageId && (S.followSync || firstLoad)) {
+    // Page changes usually arrive first through Realtime Database; skip an older Firestore echo so the
+    // page does not jump back while the teacher is flipping quickly.
+    const navAt = (b.live && b.live.at) || 0;
+    if (b.currentPageId && (S.followSync || firstLoad) && (firstLoad || pagesChanged || navAt >= S.navAt)) {
       const idx = pages.findIndex(p => p.id === b.currentPageId);
-      if (idx >= 0 && (!prev || prev.currentPageId !== b.currentPageId || firstLoad)) targetIdx = idx;
+      if (idx >= 0 && (!prev || prev.currentPageId !== b.currentPageId || firstLoad)) { targetIdx = idx; S.navAt = Math.max(S.navAt, navAt); }
     }
     if (prev && prev.currentPageId !== b.currentPageId) S.lastNavAt = Date.now();
     targetIdx = clamp(targetIdx, 0, Math.max(0, pages.length - 1));
@@ -608,6 +627,7 @@ async function showViewer(courseId, blockId) {
 }
 function leaveViewer() {
   if (pageUnsub) { pageUnsub(); pageUnsub = null; }
+  clearTimeout(viewWriteTimer); clearTimeout(viewFastTimer);
   if (S.present) exitPresent();
   if (S.block && blockRef) updateDoc(blockRef, { ['presence.' + DEVICE_ID]: deleteField() }).catch(() => {});
   if (S.pdf) { try { S.pdf.destroy(); } catch (e) {} }
@@ -646,10 +666,30 @@ async function navigate(idx, opts = {}) {
   if (idx === S.pageIndex && !opts.force) return;
   S.pageIndex = idx; S.lastNavAt = Date.now();
   updateThumbActive(); updatePager();
-  await onPageChanged();
+  // Tell the other device *before* rendering, so its page change starts in parallel with ours.
+  // One Firestore write carries page + view + presence (Firestore throttles rapid writes to one document).
   const p = currentPage();
-  if (S.followSync && p && blockRef) { const at = Date.now(); S.lastViewAt = at; S.lastWrittenView = { z: 1, x: 0, y: 0 }; updateDoc(blockRef, { currentPageId: p.id, live: { at, by: DEVICE_ID }, view: { z: 1, x: 0, y: 0, by: DEVICE_ID, at } }).catch(() => {}); }
-  sendPresence();
+  if (p && blockRef) {
+    const at = Date.now();
+    const upd = { ['presence.' + DEVICE_ID]: presenceData() };
+    if (S.followSync) {
+      const view = { z: 1, x: 0, y: 0, by: DEVICE_ID, at };
+      S.navAt = at; S.lastViewAt = at; S.lastWrittenView = { z: 1, x: 0, y: 0 }; lastFastView = { z: 1, x: 0, y: 0 };
+      Object.assign(upd, { currentPageId: p.id, live: { at, by: DEVICE_ID }, view });
+      fastSync({ nav: { pageId: p.id, at, by: DEVICE_ID }, view });
+    }
+    updateDoc(blockRef, upd).catch(() => {});
+  }
+  await onPageChanged();
+}
+/* A page change received through Realtime Database (~50 ms) ahead of the Firestore copy. */
+async function applyFastNav(n) {
+  if (!n || n.by === DEVICE_ID || !S.followSync || !S.block || !(n.at > S.navAt)) return;
+  const idx = (S.block.pages || []).findIndex(p => p.id === n.pageId); if (idx < 0) return;
+  S.navAt = n.at; S.lastNavAt = Date.now();
+  if (idx === S.pageIndex) return;
+  S.pageIndex = idx; updateThumbActive(); updatePager();
+  await onPageChanged();
 }
 async function onPageChanged() {
   resetZoom(false);
@@ -716,33 +756,73 @@ function drawStroke(ctx, W, H, s) {
 }
 
 /* Live ink: stream the stroke being drawn to the other device via Realtime Database.
-   Entry: live/{blockId}/{deviceId} = { pageId, s: stroke, at, done }.
-   The receiver draws it on the remote canvas until the same stroke id arrives from Firestore. */
-let myLiveRef = null, remoteLive = {}, liveGhosts = {}, lastLiveSend = 0, liveSendTimer = null;
+   Entry: live/{blockId}/{deviceId} = { pageId, id, t, c, w, k: { c0: [...], c1: [...] }, at, done }.
+   Only the points added since the last send are uploaded (as a new chunk c<n>), so a long stroke costs
+   the same bandwidth per update as a short one. The receiver joins the chunks and draws the stroke on
+   the remote canvas until the same stroke id arrives from Firestore.
+   Page and zoom/pan changes also go through Realtime Database (live/{blockId}__sync) for low latency;
+   Firestore keeps the durable copy. */
+let myLiveRef = null, syncRef = null, remoteLive = {}, liveGhosts = {}, lastLiveSend = 0, liveSendTimer = null, liveSent = { id: null, n: 0, k: 0 };
+function parseLive(e) {
+  if (!e) return null;
+  if (e.s) return e.s.p ? { pageId: e.pageId, done: e.done, s: e.s } : null;   // older app version: whole stroke
+  if (!e.id || !e.k) return null;
+  const keys = Object.keys(e.k).sort((a, b) => +a.slice(1) - +b.slice(1));
+  const p = [];
+  for (const key of keys) { const c = e.k[key]; if (c) for (const v of (Array.isArray(c) ? c : Object.values(c))) p.push(v); }
+  return { pageId: e.pageId, done: e.done, s: { id: e.id, t: e.t, c: e.c, w: e.w, p } };
+}
 function liveInkStart(blockId) {
-  remoteLive = {}; liveGhosts = {};
+  remoteLive = {}; liveGhosts = {}; liveSent = { id: null, n: 0, k: 0 };
   if (!rtdb) return;
   const base = rtRef(rtdb, 'live/' + blockId);
   myLiveRef = rtRef(rtdb, 'live/' + blockId + '/' + DEVICE_ID);
+  syncRef = rtRef(rtdb, 'live/' + blockId + '__sync');
   try { onDisconnect(myLiveRef).remove(); } catch (e) {}
   const unsub = onValue(base, (snap) => {
     const val = snap.val() || {}; const now = Date.now();
+    const next = {};
+    for (const [dev, raw] of Object.entries(val)) if (dev !== DEVICE_ID) { const e = parseLive(raw); if (e) next[dev] = e; }
+    // A finished stroke stays visible as a "ghost" until Firestore delivers it, so it never blinks out.
     for (const [dev, entry] of Object.entries(remoteLive)) {
-      if (!val[dev] && entry.done && entry.s) liveGhosts[entry.s.id] = { ...entry, until: now + 4000 };
+      const n = next[dev];
+      if ((!n && entry.done) || (n && n.s.id !== entry.s.id)) liveGhosts[entry.s.id] = { ...entry, until: now + 4000 };
     }
-    remoteLive = {}; for (const [dev, entry] of Object.entries(val)) if (dev !== DEVICE_ID && entry && entry.s) remoteLive[dev] = entry;
+    remoteLive = next;
     drawRemoteLive();
   }, (err) => console.warn('live ink', err));
-  S.unsubs.push(() => { unsub(); if (myLiveRef) rtRemove(myLiveRef).catch(() => {}); myLiveRef = null; remoteLive = {}; liveGhosts = {}; });
+  const unsubSync = onValue(syncRef, (snap) => {
+    const v = snap.val(); if (!v || !S.block) return;
+    if (v.nav) applyFastNav(v.nav);
+    if (v.view) applyRemoteView(v.view);
+  }, (err) => console.warn('live sync', err));
+  S.unsubs.push(() => { unsub(); unsubSync(); clearTimeout(liveSendTimer); if (myLiveRef) rtRemove(myLiveRef).catch(() => {}); myLiveRef = null; syncRef = null; remoteLive = {}; liveGhosts = {}; });
 }
+function fastSync(data) { if (syncRef) rtUpdate(syncRef, data).catch(() => {}); }
 function liveInkSend(stroke, done) {
   if (!myLiveRef || !S.strokesPageId) return;
   const now = Date.now();
-  const send = () => { lastLiveSend = Date.now(); const { ptr, ...clean } = stroke; rtSet(myLiveRef, { pageId: S.strokesPageId, s: clean, at: Date.now(), done: !!done }).catch(() => {}); };
+  const send = () => {
+    const at = lastLiveSend = Date.now();
+    if (liveSent.id !== stroke.id) {
+      liveSent = { id: stroke.id, n: stroke.p.length, k: 1 };
+      rtSet(myLiveRef, { pageId: S.strokesPageId, id: stroke.id, t: stroke.t, c: stroke.c, w: stroke.w, k: { c0: stroke.p.slice() }, at, done: !!done }).catch(() => {});
+    } else {
+      const upd = { at, done: !!done };
+      if (stroke.p.length > liveSent.n) { upd['k/c' + liveSent.k] = stroke.p.slice(liveSent.n); liveSent.k++; liveSent.n = stroke.p.length; }
+      else if (!done) return;
+      rtUpdate(myLiveRef, upd).catch(() => {});
+    }
+  };
   clearTimeout(liveSendTimer);
   if (done || now - lastLiveSend >= 40) send(); else liveSendTimer = setTimeout(send, 40 - (now - lastLiveSend));
 }
-function liveInkClear() { clearTimeout(liveSendTimer); if (myLiveRef) rtRemove(myLiveRef).catch(() => {}); }
+// id given: only clear if that stroke is still the one on the wire (a newer stroke may already be streaming).
+function liveInkClear(id) {
+  if (id && liveSent.id !== id) return;
+  clearTimeout(liveSendTimer); liveSent = { id: null, n: 0, k: 0 };
+  if (myLiveRef) rtRemove(myLiveRef).catch(() => {});
+}
 function drawRemoteLive() {
   const c = V.remotec; if (!c) return; const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, c.width, c.height);
@@ -767,21 +847,36 @@ function applyTransform() {
   if (q !== S.renderQuality) { S.renderQuality = q; scheduleRender(); }
 }
 /* Share zoom/pan with the other device (normalised to page size so screen sizes may differ). */
-let viewWriteTimer = null;
+/* Two paths: while zooming/panning, the view streams through Realtime Database ~15×/s (throttled,
+   so the other device moves along instead of jumping when the gesture ends). Firestore gets one
+   write after the gesture settles — it limits sustained writes to about one per second per document,
+   and going over that is what made sync fall behind. */
+let viewWriteTimer = null, viewFastTimer = null, lastFastSend = 0, lastFastView = null;
+const sameView = (a, b) => !!a && !!b && a.z === b.z && a.x === b.x && a.y === b.y;
 function currentView() { const w = V.wrap.clientWidth || 1, h = V.wrap.clientHeight || 1; return { z: Math.round(S.zoom * 1000) / 1000, x: Math.round(S.panX / w * 10000) / 10000, y: Math.round(S.panY / h * 10000) / 10000 }; }
 function scheduleViewWrite() {
   if (!S.followSync || !blockRef || !S.block) return;
+  if (syncRef) {
+    clearTimeout(viewFastTimer);
+    viewFastTimer = setTimeout(() => {
+      if (!syncRef) return;
+      const v = currentView(); if (sameView(v, lastFastView)) return;
+      lastFastView = v; const at = lastFastSend = Date.now(); S.lastViewAt = at;
+      fastSync({ view: { ...v, by: DEVICE_ID, at } });
+    }, Math.max(0, 66 - (Date.now() - lastFastSend)));
+  }
   clearTimeout(viewWriteTimer);
   viewWriteTimer = setTimeout(() => {
-    const v = currentView(); const lw = S.lastWrittenView;
-    if (lw && lw.z === v.z && lw.x === v.x && lw.y === v.y) return;
+    if (!blockRef) return;
+    const v = currentView();
+    if (sameView(v, S.lastWrittenView)) return;
     S.lastWrittenView = v; const at = Date.now(); S.lastViewAt = at;
     updateDoc(blockRef, { view: { ...v, by: DEVICE_ID, at } }).catch(() => {});
-  }, 120);
+  }, syncRef ? 600 : 120);
 }
 function applyRemoteView(v) {
   if (!v || v.by === DEVICE_ID || !S.followSync || !(v.at > S.lastViewAt)) return;
-  S.lastViewAt = v.at; S.lastWrittenView = { z: v.z, x: v.x, y: v.y };
+  S.lastViewAt = v.at; S.lastWrittenView = lastFastView = { z: v.z, x: v.x, y: v.y };
   const w = V.wrap.clientWidth || 1, h = V.wrap.clientHeight || 1;
   S.zoom = clamp(v.z || 1, 1, 8); S.panX = (v.x || 0) * w; S.panY = (v.y || 0) * h;
   S.applyingRemoteView = true; try { applyTransform(); } finally { S.applyingRemoteView = false; }
@@ -830,7 +925,7 @@ function initStageInput() {
     if (ptrs.size === 2) {
       const [a, b] = Array.from(ptrs.values());
       pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y), z0: S.zoom, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, px: S.panX, py: S.panY };
-      pan = null; if (stroke) { stroke = null; liveClear(); }
+      pan = null; if (stroke) { stroke = null; liveClear(); liveInkClear(); }
     } else if (ptrs.size === 1) {
       pan = { x: e.clientX, y: e.clientY, px: S.panX, py: S.panY, moved: false };
       const now = Date.now();
@@ -958,19 +1053,16 @@ function pageRef(pageId) { return doc(blockRef, 'pages', pageId); }
 function subscribePageStrokes() {
   const p = currentPage();
   if (pageUnsub) { pageUnsub(); pageUnsub = null; }
-  S.strokes = {}; S.strokesPageId = p ? p.id : null;
-  if (!p) return;
-  pageUnsub = onSnapshot(pageRef(p.id), (snap) => {
-    if (S.strokesPageId !== p.id) return;
-    S.strokes = (snap.exists() && snap.data().strokes) || {};
-    drawAnnotations();
-  }, (err) => console.warn('page strokes', err));
+  S.strokesPageId = p ? p.id : null;
+  // Strokes come from the block-wide pages listener in showViewer; keep the same object so local
+  // edits on this page are reflected in the cache too.
+  S.strokes = p ? (S.allStrokes[p.id] || (S.allStrokes[p.id] = {})) : {};
 }
 function commitStroke(s) {
   if (!S.strokesPageId) return;
   const { ptr, ...clean } = s;
   S.strokes[clean.id] = clean; drawAnnotations();
-  setDoc(pageRef(S.strokesPageId), { strokes: { [clean.id]: clean } }, { merge: true }).then(liveInkClear).catch(e => toast('Save failed: ' + e.message, 'err'));
+  setDoc(pageRef(S.strokesPageId), { strokes: { [clean.id]: clean } }, { merge: true }).then(() => liveInkClear(clean.id)).catch(e => toast('Save failed: ' + e.message, 'err'));
   pushOp({ kind: 'add', pageId: S.strokesPageId, strokes: { [clean.id]: clean } });
 }
 function pushOp(op) { S.undo.push(op); if (S.undo.length > 200) S.undo.shift(); S.redo = []; updateUndoButtons(); }
@@ -992,7 +1084,7 @@ function clearPage() {
   if (!confirm('Clear all annotations on this page? (Undo is available.)')) return;
   const all = { ...S.strokes };
   pushOp({ kind: 'remove', pageId: S.strokesPageId, strokes: all });
-  S.strokes = {}; drawAnnotations();
+  S.strokes = S.allStrokes[S.strokesPageId] = {}; drawAnnotations();
   setDoc(pageRef(S.strokesPageId), { strokes: {} }).catch(e => toast('Save failed: ' + e.message, 'err'));
 }
 function toggleAnnVisible() { S.annVisible = !S.annVisible; V.annc.classList.toggle('hidden', !S.annVisible); $('#btn-annvis').classList.toggle('active', !S.annVisible); toast(S.annVisible ? 'Annotations shown' : 'Annotations hidden (still saved)'); }
@@ -1014,7 +1106,7 @@ async function deletePage(pageId) {
   if (!confirm('Delete this blank page and its annotations?')) return;
   const idx = clamp(S.pageIndex, 0, Math.max(0, pages.length - 1));
   const cur = pages[idx] ? pages[idx].id : null;
-  await updateDoc(blockRef, { pages, currentPageId: cur });
+  await updateDoc(blockRef, { pages, currentPageId: cur, live: { at: Date.now(), by: DEVICE_ID } });
   deleteDoc(pageRef(pageId)).catch(() => {});
 }
 
@@ -1073,10 +1165,10 @@ function updateThumbActive() {
 function toggleThumbs() { V.thumbs.classList.toggle('collapsed'); $('#btn-thumbs').classList.toggle('active', !V.thumbs.classList.contains('collapsed')); scheduleRender(); }
 
 /* Presence / sync status */
+function presenceData() { const p = currentPage(); return { name: DEVICE_NAME, pageId: p ? p.id : null, at: Date.now(), follow: S.followSync }; }
 function sendPresence() {
   if (!blockRef || !S.block) return;
-  const p = currentPage();
-  updateDoc(blockRef, { ['presence.' + DEVICE_ID]: { name: DEVICE_NAME, pageId: p ? p.id : null, at: Date.now(), follow: S.followSync } }).catch(() => {});
+  updateDoc(blockRef, { ['presence.' + DEVICE_ID]: presenceData() }).catch(() => {});
 }
 function otherDevices() {
   const pr = (S.block && S.block.presence) || {}; const now = Date.now();

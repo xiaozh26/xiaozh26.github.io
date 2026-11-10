@@ -111,10 +111,14 @@ use **Share → Add to Home Screen** for a chrome-free, app-like window.
   own bars but does not ask Safari for fullscreen, because Safari exits fullscreen on some
   swipes. For a completely bar-free iPad window use Safari's *Share → Add to Home Screen*.
 - **Live ink**: while you draw on the iPad, the partial stroke is streamed to the laptop 25
-  times a second through Realtime Database and shown on a separate layer; the finished stroke
-  is then saved to Firestore. Click the sync pill to see whether live ink is on.
+  times a second through Realtime Database (only the newly added points are sent each time) and
+  shown on a separate layer; the finished stroke is then saved to Firestore. Click the sync pill
+  to see whether live ink is on.
 - **View sync**: page, zoom and pan are mirrored between devices (link icon at the top turns it
-  off for one device).
+  off for one device). Page flips and zoom/pan travel through Realtime Database for low latency;
+  Firestore receives one write per page flip and one after a zoom/pan gesture settles, staying
+  under its limit of about one write per second per document. Annotations for every page of the
+  open block are kept loaded, so flipping pages shows ink immediately.
 - **Loading speed**: each device downloads a deck once (six parallel connections) and keeps it
   in the browser's IndexedDB; after that, opening the block is instant. The course page
   pre-downloads any online slides in the background, so open it on the iPad a minute before
