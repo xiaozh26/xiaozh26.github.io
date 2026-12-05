@@ -1,3 +1,1 @@
 User-agent: *
-Disallow: /teaching
-Disallow: /teaching/
